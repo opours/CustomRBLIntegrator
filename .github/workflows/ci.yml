@@ -1,0 +1,22 @@
+name: CustomRBLIntegrator CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bash syntax check
+        run: bash -n CustomRBLIntegrator.sh
+
+      - name: ShellCheck (errors only)
+        run: shellcheck -S error CustomRBLIntegrator.sh
+
+      - name: Verify example config present
+        run: test -s CustomRBLIntegrator.conf.example

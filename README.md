@@ -9,6 +9,9 @@ meta:
 ---
 
 ## Overview
+
+[![CustomRBLIntegrator CI](https://github.com/opours/CustomRBLIntegrator/actions/workflows/ci.yml/badge.svg)](https://github.com/opours/CustomRBLIntegrator/actions/workflows/ci.yml)
+
 CustomRBLIntegrator is a script developed by Mickaël DUBARD (www.opours.net) for Linux Firewalls (originally built for IPFire).
 The aim is to add the possibility of including Iptables rules for custom  real-time blackhole lists (RBLs) stored locally or imported via API, http or https. 
 This script automate the process of downloading, updating, and enforcing network security policies based on RBLs and other IP blacklist sources. 
