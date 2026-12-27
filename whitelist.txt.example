@@ -1,0 +1,18 @@
+###############################################################################
+# CustomRBLIntegrator - Example Whitelist Configuration File
+# Format: One IP or CIDR per line (comments starting with # or ; supported)
+# These IPs/subnets are excluded from CustomRBLIntegrator and purged from
+# native IPFire ipblocklist sets when APPLY_WHITELIST_TO_NATIVE_IPBLOCKLIST=1.
+###############################################################################
+
+# RFC 1918 Private & Local Networks
+10.0.0.0/8
+172.16.0.0/12
+192.168.0.0/16
+127.0.0.0/8
+100.64.0.0/10
+
+# Public DNS Resolvers (examples)
+1.1.1.1            # Cloudflare Primary
+9.9.9.9            # Quad9 Primary
+8.8.8.8            # Google Primary

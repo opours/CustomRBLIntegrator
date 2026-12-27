@@ -161,3 +161,19 @@ IPV6_IPSET_SAVE_FILE="${IPSET_SAVE_DIR}/$IPV6_IPSET_NAME.ipset"
 GLOBAL_INFO_FILE="${REPORTS_DIR}/info-global-RBL.info"
 #
 IPBLOCKLIST_CONF_DIR="/var/lib/ipblocklist"
+
+# ==============================================================================
+# v0.4 — Whitelist, Outbound LAN -> RBL Audit & Daily HTML Investigation Report
+# ==============================================================================
+WHITELIST_FILE="$SCRIPT_DIR/whitelist.txt"
+APPLY_WHITELIST_TO_NATIVE_IPBLOCKLIST=1
+BLOCK_OUTBOUND=0
+OUTBOUND_ALERT_CUSTOM_RBL=1
+OUTBOUND_ALERT_NATIVE_IPBLOCKLIST=1
+OUTBOUND_ALERT_COOLDOWN=43200
+OUTBOUND_ALERT_MIN_INTERVAL=900
+REPORTS_RETENTION_DAYS=30
+IPTABLES_OUT_AUDIT_LOG_PREFIX="CUSTRBL_OUT_ALERT"
+OUTBOUND_ALERT_STATE_FILE="${REPORTS_DIR}/outbound_alert_cooldown.state"
+OUTBOUND_ALERT_LASTRUN_FILE="${REPORTS_DIR}/outbound_alert_lastrun.state"
+SYSLOG_FILE="/var/log/messages"

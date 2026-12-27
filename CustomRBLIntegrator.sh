@@ -5,9 +5,9 @@
 ##                  CustomRBLIntegrator                                                                                 ##
 ##                                                                                                                      ##
 ## Autor(s) : Mickaël DUBARD (www.opours.net) & AI assisted - https://github.com/opours/CustomRBLIntegrator  ##
-## Version  : 0.2                                                                                                       ##
+## Version  : 0.4                                                                                                       ##
 ## Created on   : 22.05.2024                                                                                            ##
-## Last update  : 18.05.2026                                                                                            ##
+## Last update  : 09.11.2026                                                                                            ##
 ## Description  :                                                                                                       ##
 ##          Add the possibility of including Iptables rules for custom real-time blackhole lists                        ##
 ##          (RBLs) stored locally or imported via API, http or https. This script automate the                          ##
@@ -44,10 +44,12 @@ error_occurred=false
 #
 # Help function to display usage
 usage() {
-	echo "Usage: $0 [-c] [-u] [-i] [-v] [-b] [-h]"
+	echo "Usage: $0 [-c] [-u] [-i] [-a] [-d] [-v] [-b] [-h]"
 	echo "  -c  Check for the presence of the customized ipset list. If the list does not exist, the -i option will be automatically applied" 
 	echo "  -u  Update RBL list only"
 	echo "  -i  Implement IPs and subnetworks according to the existing referent list"
+	echo "  -a  Check outbound LAN -> RBL hits (Custom + Native IPFire RBLs) and send Anti-Storm Digest Alert email"
+	echo "  -d  Generate and send the 24h Daily HTML Security & RBL Investigation Report"
 	echo "  -v  Verbose mode (detailed output on screen)"
 	echo "  -b  Boot mode: Exit gracefully without doing anything if the system uptime is less than 5 minutes"
 	echo "  -h  Display this help message"
@@ -58,6 +60,8 @@ usage() {
 check_presence_custom_RBL=false
 update_only=false
 implement_ips=false
+alert_check_mode=false
+daily_report_mode=false
 error_occurred=false
 valid_option=false
 email_to_send=false
@@ -67,11 +71,13 @@ verbose=false
 START_TIME=$SECONDS
 #
 # Process command-line options
-while getopts "cuivbh" opt; do
+while getopts "cuiafdvbh" opt; do
 	case $opt in
 		c) check_presence_custom_RBL=true ; valid_option=true ;;
 		u) update_only=true ; valid_option=true ;;
 		i) implement_ips=true; valid_option=true ;;
+		a) alert_check_mode=true; valid_option=true ;;
+		d) daily_report_mode=true; valid_option=true ;;
 		v) verbose=true ;;
 		b) boot_mode=true ;;
 		h) usage ;;
@@ -132,33 +138,191 @@ cleanup() {
 #
 # Function to send email
 send_mail() {
-	if [ -n "$ADMIN_MAIL" ]
-		then
-			if $error_occurred
-				then
-					subject="[ERROR] RBL Integration Issues on $(hostname)"
-					body="Errors occurred during the script execution on $(date). Please check the logs for details."
-				else
-					subject="An update has been performed by the CustomRBLIntegrator script on $(hostname)"
-					body="CustomRBLIntegrator script has updated the RBL lists or/and Iptables rules on $(date). Please check the logs for details."
-			fi
-			log_step "Send email notification to ADMIN_MAIL [ $ADMIN_MAIL ] via sendmail"
-			{
-			  echo "From: $ADMIN_MAIL"
-			  echo "To: $ADMIN_MAIL"
-			  echo "Subject: $subject"
-			  echo ""
-			  echo "$body"
-			  echo ""
-			  echo "--- SUMMARY LOGS ---"
-			  grep -E "\[STEP\]|\[RESULT\]|\[ERROR\]|\[WARNING\]|\[IPSTATS\]" "${LOG_FILE}" | sed 's/\[IPSTATS\] //g'
-			} > "${TMPMAILFILE}"
-			
-			sendmail -f "$ADMIN_MAIL" -t < "${TMPMAILFILE}"
-			[ -f "${TMPMAILFILE}" ] && rm "${TMPMAILFILE}"
-		else
-			log_info "> ADMIN_MAIL variable is not set. Skipping email notification."
+	if [ -z "$ADMIN_MAIL" ]; then
+		log_info "> ADMIN_MAIL variable is not set. Skipping email notification."
+		return 0
 	fi
+
+	local host_name=$(hostname)
+	local run_date=$(date '+%d/%m/%Y à %H:%M:%S')
+	local elapsed_sec=${ELAPSED_TIME:-$(( SECONDS - START_TIME ))}
+	local elapsed_fmt="$((elapsed_sec / 60)) min $((elapsed_sec % 60)) sec"
+
+	# Get active set statistics
+	local entries_v4=$(ipset list "$IPV4_IPSET_NAME" 2>/dev/null | grep '^Number of entries:' | awk '{print $4}')
+	entries_v4=${entries_v4:-0}
+	local mem_v4_bytes=$(ipset list "$IPV4_IPSET_NAME" 2>/dev/null | grep '^Size in memory:' | awk '{print $4}')
+	local mem_v4="N/A"
+	if [ -n "$mem_v4_bytes" ]; then
+		local mem_kb=$((mem_v4_bytes / 1024))
+		if [ "$mem_kb" -gt 1024 ]; then
+			mem_v4="$((mem_kb / 1024)) Mo"
+		else
+			mem_v4="${mem_kb} Ko"
+		fi
+	fi
+
+	local wl_stat="0 IP"
+	if [ -f "${WHITELIST_FILE}" ]; then
+		local wl_items=$(sed -e 's/[#;].*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "${WHITELIST_FILE}" | grep -v '^$' | wc -l)
+		wl_stat="Active (${wl_items} cibles)"
+	fi
+
+	local out_stat="Désactivé (LAN sécurisé)"
+	local out_badge_color="#10b981"
+	if [ "${BLOCK_OUTBOUND:-0}" -eq 1 ]; then
+		out_stat="Activé (Filtrage sortant)"
+		out_badge_color="#f59e0b"
+	fi
+
+	# Determine status banner and subject
+	local banner_color="#059669"
+	local status_badge="✅ MISE À JOUR RÉUSSIE"
+	local subject="🛡️ [RBL-OK] $(hostname -s) — ${entries_v4} IPs actives (${elapsed_fmt})"
+	if $error_occurred; then
+		banner_color="#dc2626"
+		status_badge="❌ ÉCHEC / ERREUR DÉTECTÉE"
+		subject="🚨 [RBL-ERREUR] Problème d'intégration RBL sur $(hostname)"
+	fi
+
+	# Generate table rows for processed sources
+	local sources_rows=""
+	while IFS= read -r line; do
+		local s_name=$(echo "$line" | sed -n 's/.*Successfully processed \[ \([^]]*\) \] : \([0-9]*\) IPv4 IPs, \([0-9]*\) IPv4 subnets.*/\1/p')
+		local s_ips=$(echo "$line" | sed -n 's/.*Successfully processed \[ \([^]]*\) \] : \([0-9]*\) IPv4 IPs, \([0-9]*\) IPv4 subnets.*/\2/p')
+		local s_sub=$(echo "$line" | sed -n 's/.*Successfully processed \[ \([^]]*\) \] : \([0-9]*\) IPv4 IPs, \([0-9]*\) IPv4 subnets.*/\3/p')
+		if [ -n "$s_name" ]; then
+			local badge="<span style='background:#dcfce7;color:#166534;padding:3px 8px;border-radius:12px;font-size:11px;font-weight:bold;'>Synchronisé</span>"
+			if [ "$s_ips" -eq 0 ] && [ "$s_sub" -eq 0 ]; then
+				badge="<span style='background:#f1f5f9;color:#64748b;padding:3px 8px;border-radius:12px;font-size:11px;'>Vide</span>"
+			fi
+			sources_rows+="<tr>
+				<td style='padding:9px 12px;border-bottom:1px solid #e2e8f0;font-weight:600;color:#1e293b;'>${s_name}</td>
+				<td style='padding:9px 12px;border-bottom:1px solid #e2e8f0;text-align:right;color:#0f172a;font-family:monospace;'>${s_ips}</td>
+				<td style='padding:9px 12px;border-bottom:1px solid #e2e8f0;text-align:right;color:#0f172a;font-family:monospace;'>${s_sub}</td>
+				<td style='padding:9px 12px;border-bottom:1px solid #e2e8f0;text-align:center;'>${badge}</td>
+			</tr>"
+		fi
+	done < <(grep "Successfully processed" "${LOG_FILE}" 2>/dev/null)
+
+	# Format detailed raw log summary for collapsible section
+	local raw_logs=$(grep -E "\[STEP\]|\[RESULT\]|\[ERROR\]|\[WARNING\]" "${LOG_FILE}" | tail -n 35 | sed 's/</\&lt;/g; s/>/\&gt;/g')
+
+	log_step "Generating modern responsive HTML email report for [ $ADMIN_MAIL ]..."
+
+	{
+		echo "From: $ADMIN_MAIL"
+		echo "To: $ADMIN_MAIL"
+		echo "Subject: $subject"
+		echo "MIME-Version: 1.0"
+		echo "Content-Type: text/html; charset=UTF-8"
+		echo ""
+		cat << EOF
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>$subject</title>
+</head>
+<body style="margin:0;padding:20px;background-color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#334155;">
+
+<div style="max-width:650px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;box-shadow:0 4px 6px -1px rgba(0,0,0,0.1),0 2px 4px -2px rgba(0,0,0,0.1);border:1px solid #e2e8f0;">
+
+  <!-- Header Banner -->
+  <div style="background:${banner_color};padding:24px;color:#ffffff;text-align:left;">
+    <div style="display:inline-block;background:rgba(255,255,255,0.2);padding:4px 10px;border-radius:20px;font-size:12px;font-weight:bold;margin-bottom:8px;letter-spacing:0.5px;">
+      ${status_badge}
+    </div>
+    <h1 style="margin:0;font-size:22px;font-weight:700;letter-spacing:-0.5px;">CustomRBLIntegrator v0.4</h1>
+    <p style="margin:6px 0 0 0;font-size:14px;opacity:0.9;">Pare-feu : <strong>${host_name}</strong> &bull; Exécution du ${run_date}</p>
+  </div>
+
+  <!-- KPI Cards Grid -->
+  <div style="padding:20px 24px 10px 24px;">
+    <table style="width:100%;border-collapse:collapse;">
+      <tr>
+        <td style="width:50%;padding:6px;">
+          <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px;text-align:center;">
+            <div style="font-size:11px;text-transform:uppercase;color:#64748b;font-weight:bold;margin-bottom:4px;">IPs Bloquées en RAM</div>
+            <div style="font-size:24px;font-weight:800;color:#0f172a;">${entries_v4}</div>
+            <div style="font-size:11px;color:#059669;margin-top:2px;">Type hash:net (${mem_v4})</div>
+          </div>
+        </td>
+        <td style="width:50%;padding:6px;">
+          <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px;text-align:center;">
+            <div style="font-size:11px;text-transform:uppercase;color:#64748b;font-weight:bold;margin-bottom:4px;">Durée de traitement</div>
+            <div style="font-size:24px;font-weight:800;color:#0f172a;">${elapsed_fmt}</div>
+            <div style="font-size:11px;color:#64748b;margin-top:2px;">Swap atomique 0 coupure</div>
+          </div>
+        </td>
+      </tr>
+      <tr>
+        <td style="width:50%;padding:6px;">
+          <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px;text-align:center;">
+            <div style="font-size:11px;text-transform:uppercase;color:#64748b;font-weight:bold;margin-bottom:4px;">Protection Whitelist</div>
+            <div style="font-size:16px;font-weight:700;color:#059669;margin-top:4px;">🛡️ Sanctuarisée</div>
+            <div style="font-size:11px;color:#64748b;margin-top:2px;">${wl_stat}</div>
+          </div>
+        </td>
+        <td style="width:50%;padding:6px;">
+          <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px;text-align:center;">
+            <div style="font-size:11px;text-transform:uppercase;color:#64748b;font-weight:bold;margin-bottom:4px;">Trafic LAN Sortant</div>
+            <div style="font-size:15px;font-weight:700;color:${out_badge_color};margin-top:4px;">${out_stat}</div>
+            <div style="font-size:11px;color:#64748b;margin-top:2px;">Chaîne BLOCKLISTOUT</div>
+          </div>
+        </td>
+      </tr>
+    </table>
+  </div>
+
+  <!-- Sources Table -->
+  <div style="padding:10px 24px 20px 24px;">
+    <h3 style="margin:0 0 12px 0;font-size:15px;color:#0f172a;font-weight:700;">📋 Détail des listes RBL intégrées</h3>
+    <table style="width:100%;border-collapse:collapse;font-size:13px;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;">
+      <thead>
+        <tr style="background:#f1f5f9;color:#475569;text-align:left;">
+          <th style="padding:10px 12px;font-weight:600;border-bottom:2px solid #cbd5e1;">Source RBL</th>
+          <th style="padding:10px 12px;font-weight:600;text-align:right;border-bottom:2px solid #cbd5e1;">Adresses IPv4</th>
+          <th style="padding:10px 12px;font-weight:600;text-align:right;border-bottom:2px solid #cbd5e1;">Sous-réseaux</th>
+          <th style="padding:10px 12px;font-weight:600;text-align:center;border-bottom:2px solid #cbd5e1;">Statut</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${sources_rows}
+      </tbody>
+    </table>
+  </div>
+
+  <!-- SSH Quick Commands -->
+  <div style="margin:0 24px 20px 24px;padding:14px;background:#f8fafc;border-left:4px solid #3b82f6;border-radius:4px;font-size:12px;">
+    <div style="font-weight:bold;color:#1e40af;margin-bottom:6px;">🛠️ Vérification rapide en console SSH :</div>
+    <code style="color:#0f172a;display:block;margin-bottom:3px;">ipset list ${IPV4_IPSET_NAME} | head -n 15</code>
+    <code style="color:#0f172a;display:block;">iptables -L BLOCKLISTIN -n -v</code>
+  </div>
+
+  <!-- Collapsible Technical Logs -->
+  <div style="padding:0 24px 24px 24px;">
+    <details style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px 14px;">
+      <summary style="cursor:pointer;font-weight:600;font-size:12px;color:#64748b;">🔍 Consulter les extraits de logs d'exécution...</summary>
+      <pre style="margin-top:10px;padding:12px;background:#0f172a;color:#f8fafc;border-radius:6px;font-size:11px;line-height:1.5;overflow-x:auto;white-space:pre-wrap;max-height:260px;">${raw_logs}</pre>
+    </details>
+  </div>
+
+  <!-- Footer -->
+  <div style="background:#f8fafc;padding:14px 24px;border-top:1px solid #e2e8f0;font-size:11px;color:#94a3b8;text-align:center;">
+    CustomRBLIntegrator v0.4 &bull; Par Mickaël DUBARD &bull; Déployé sur IPFire (${host_name})
+  </div>
+
+</div>
+
+</body>
+</html>
+EOF
+	} > "${TMPMAILFILE}"
+
+	sendmail -f "$ADMIN_MAIL" -t < "${TMPMAILFILE}"
+	[ -f "${TMPMAILFILE}" ] && rm "${TMPMAILFILE}"
 }
 #
 # Function to count ips and subnets
@@ -747,6 +911,22 @@ update_rbl_list() {
 	##########################################################################################
 	#
 	#
+	# Filter collected IPs against local Whitelist (supports full-line and inline # or ; comments)
+	if [ -f "${WHITELIST_FILE}" ]; then
+		log_step "Filtering collected IPs against Whitelist [ ${WHITELIST_FILE} ]..."
+		wl_patterns=$(sed -e 's/[#;].*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "${WHITELIST_FILE}" | grep -v '^$')
+		if [ -n "$wl_patterns" ]; then
+			wl_tmp=$(mktemp)
+			echo "$wl_patterns" > "$wl_tmp"
+			filtered_tmp=$(mktemp)
+			grep -v -F -x -f "$wl_tmp" "${SORTED_NEW_IPS}" > "$filtered_tmp"
+			excluded_count=$(grep -F -x -f "$wl_tmp" "${SORTED_NEW_IPS}" | wc -l)
+			log_result "Whitelist filter applied: [ $excluded_count ] critical IPs/subnets excluded from blocklist."
+			mv "$filtered_tmp" "${SORTED_NEW_IPS}"
+			rm -f "$wl_tmp"
+		fi
+	fi
+	#
 	log_info "> Check reference file and modify if necessary"
 	if [ ! -s "${REFERENCE_FILE}" ]
 		then
@@ -787,6 +967,7 @@ update_rbl_list() {
 #
 clean_iptables_rules() {
 	local ipset_name=$1
+	local mode=${2:-all}
 
 	# Checking the ipset_name parameter
 	if [ -z "$ipset_name" ]; then
@@ -794,7 +975,7 @@ clean_iptables_rules() {
 		return 1
 	fi
 
-	log_info "> Cleaning iptables rules for IPSET $ipset_name"
+	log_info "> Cleaning iptables rules for IPSET $ipset_name (mode: $mode)"
 
 	# Determine the correct iptables command based on the protocol family
 	local iptables_cmd="iptables"
@@ -807,15 +988,23 @@ clean_iptables_rules() {
 	local parent_chains=()
 	if [[ "$ipset_name" == *"_V6"* ]]
 		then
-			parent_chains=(
-				"$IPV6_IPTABLES_PARENT_CUSTOM_IN_CHAIN"
-				"$IPV6_IPTABLES_PARENT_CUSTOM_OUT_CHAIN"
-			)
+			if [ "$mode" == "outbound_only" ]; then
+				parent_chains=("$IPV6_IPTABLES_PARENT_CUSTOM_OUT_CHAIN")
+			else
+				parent_chains=(
+					"$IPV6_IPTABLES_PARENT_CUSTOM_IN_CHAIN"
+					"$IPV6_IPTABLES_PARENT_CUSTOM_OUT_CHAIN"
+				)
+			fi
 		else
-			parent_chains=(
-				"$IPV4_IPTABLES_PARENT_CUSTOM_IN_CHAIN"
-				"$IPV4_IPTABLES_PARENT_CUSTOM_OUT_CHAIN"
-			)
+			if [ "$mode" == "outbound_only" ]; then
+				parent_chains=("$IPV4_IPTABLES_PARENT_CUSTOM_OUT_CHAIN")
+			else
+				parent_chains=(
+					"$IPV4_IPTABLES_PARENT_CUSTOM_IN_CHAIN"
+					"$IPV4_IPTABLES_PARENT_CUSTOM_OUT_CHAIN"
+				)
+			fi
 	fi
 
 	for chain in "${parent_chains[@]}"; do
@@ -924,6 +1113,7 @@ add_iptables_parent_rule() {
 	local child_chain=$2
 	local ipset_name=$3
 	local direction=$4
+	local ctstate_filter=${5:-""}
 	#
 	# Determine the correct iptables command based on the protocol family
 	local iptables_cmd="iptables"
@@ -950,7 +1140,18 @@ add_iptables_parent_rule() {
 			log_error "     [ABORDING] Child chain $child_chain does not exist. Exiting..."
 			return 1
 	else
-		local action_rule=("$parent_chain" "-m" "set" "--match-set" "$ipset_name" "$direction" "-j" "$child_chain")
+		# Clean any existing rule referencing this ipset in parent_chain before adding the updated one
+		local existing_rules=$($iptables_cmd -L "$parent_chain" -n --line-numbers | grep -E "match-set $ipset_name $direction" | awk '{print $1}' | sort -rn)
+		for rnum in $existing_rules; do
+			$iptables_cmd -D "$parent_chain" "$rnum" 2>/dev/null || true
+		done
+
+		local action_rule=("$parent_chain" "-m" "set" "--match-set" "$ipset_name" "$direction")
+		if [ -n "$ctstate_filter" ]; then
+			action_rule+=("-m" "conntrack" "--ctstate" "$ctstate_filter")
+		fi
+		action_rule+=("-j" "$child_chain")
+
 		log_info "> Adding action rule to parent chain [ $parent_chain ] for child chain [ $child_chain ]"
 		if ! $iptables_cmd -C "${action_rule[@]}" 2>/dev/null
 			then
@@ -964,118 +1165,156 @@ add_iptables_parent_rule() {
 	log_info "> Configuration complete for PARENT chain: $parent_chain."
 		}
 #
+# Apply local whitelist.txt (supports # and ; comments) to CustomRBLIntegrator and IPFire's native ipblocklist sets in memory
+apply_whitelist_to_native_ipsets() {
+	if [ ! -f "${WHITELIST_FILE}" ]; then
+		return 0
+	fi
+	log_step "Purging whitelisted IPs/subnets from active ipset lists..."
+	local target_sets=("${IPV4_IPSET_NAME}")
+	if [ "${APPLY_WHITELIST_TO_NATIVE_IPBLOCKLIST:-1}" -eq 1 ]; then
+		local native_sets=($(ipset list -n 2>/dev/null | grep -v -E "^(${IPV4_IPSET_NAME}|${IPV6_IPSET_NAME}|${IPV4_IPSET_NAME}_swap|${IPV6_IPSET_NAME}_swap)$"))
+		target_sets+=("${native_sets[@]}")
+	fi
+	local purged_total=0
+	while IFS= read -r wl_entry; do
+		[ -z "$wl_entry" ] && continue
+		for nset in "${target_sets[@]}"; do
+			if ipset test "$nset" "$wl_entry" &>/dev/null; then
+				if ipset del "$nset" "$wl_entry" &>/dev/null; then
+					log_result "Removed whitelisted entry [ $wl_entry ] from ipset [ $nset ]"
+					((purged_total++))
+				fi
+			fi
+		done
+	done < <(sed -e 's/[#;].*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "${WHITELIST_FILE}" | grep -v '^$')
+	log_info "> Whitelist check complete ($purged_total entries removed from active ipsets)."
+}
+#
 # Checking or updating Iptables rules
 check_update_iptables_rules() {
 	#
 	# Checking or Updating iptables rules for inbound and outbound traffic on IPV4 Ipset custom list [ $IPV4_IPSET_NAME ]
 	if [ "$network_type" == "ipv4" ] || [ "$network_type" == "dual" ]
 		then
-						log_info "> Checking or updating Iptables CHILD rules for inbound and outbound traffic on IPV4 Ipset custom list [ $IPV4_IPSET_NAME ]"
-			add_iptables_child_rule "$IPV4_IPTABLES_PARENT_CUSTOM_IN_CHAIN" "$IPV4_IPTABLES_CHILD_CUSTOM_IN_CHAIN" "$IPV4_IPSET_NAME" "${IPTABLES_LOG_PREFIX}:" "$IPTABLES_LOG_LIMIT_RATE" "$IPTABLES_LOG_LIMIT_BURST" "LOG"
+			log_info "> Checking or updating Iptables CHILD rules for INBOUND traffic on IPV4 Ipset custom list [ $IPV4_IPSET_NAME ]"
+			iptables -F "$IPV4_IPTABLES_CHILD_CUSTOM_IN_CHAIN" 2>/dev/null || true
+			add_iptables_child_rule "$IPV4_IPTABLES_PARENT_CUSTOM_IN_CHAIN" "$IPV4_IPTABLES_CHILD_CUSTOM_IN_CHAIN" "$IPV4_IPSET_NAME" "${IPTABLES_LOG_PREFIX}: " "$IPTABLES_LOG_LIMIT_RATE" "$IPTABLES_LOG_LIMIT_BURST" "LOG"
 			add_iptables_child_rule "$IPV4_IPTABLES_PARENT_CUSTOM_IN_CHAIN" "$IPV4_IPTABLES_CHILD_CUSTOM_IN_CHAIN" "$IPV4_IPSET_NAME" "" "" "" "$IPTABLES_RULE"
-			add_iptables_child_rule "$IPV4_IPTABLES_PARENT_CUSTOM_OUT_CHAIN" "$IPV4_IPTABLES_CHILD_CUSTOM_OUT_CHAIN" "$IPV4_IPSET_NAME" "${IPTABLES_LOG_PREFIX}:" "$IPTABLES_LOG_LIMIT_RATE" "$IPTABLES_LOG_LIMIT_BURST" "LOG"
-			add_iptables_child_rule "$IPV4_IPTABLES_PARENT_CUSTOM_OUT_CHAIN" "$IPV4_IPTABLES_CHILD_CUSTOM_OUT_CHAIN" "$IPV4_IPSET_NAME" "" "" "" "$IPTABLES_RULE"
-			#
-						log_info "> Checking or updating Iptables PARENT rules for inbound and outbound traffic on IPV4 Ipset custom list [ $IPV4_IPSET_NAME ]"
-			add_iptables_parent_rule "$IPV4_IPTABLES_PARENT_CUSTOM_IN_CHAIN" "$IPV4_IPTABLES_CHILD_CUSTOM_IN_CHAIN" "$IPV4_IPSET_NAME" "src"
-			add_iptables_parent_rule "$IPV4_IPTABLES_PARENT_CUSTOM_OUT_CHAIN" "$IPV4_IPTABLES_CHILD_CUSTOM_OUT_CHAIN" "$IPV4_IPSET_NAME" "dst"
-						log_info "> Iptables rules have been created or checked for Ipset custom list [ $IPV4_IPSET_NAME ]."
+
+			# If BLOCK_OUTBOUND=0, only match NEW inbound connections in BLOCKLISTIN so return traffic (ESTABLISHED,RELATED) for LAN-initiated connections is never dropped!
+			local in_ctstate=""
+			if [ "${BLOCK_OUTBOUND:-0}" -eq 0 ]; then
+				in_ctstate="NEW"
+			fi
+			add_iptables_parent_rule "$IPV4_IPTABLES_PARENT_CUSTOM_IN_CHAIN" "$IPV4_IPTABLES_CHILD_CUSTOM_IN_CHAIN" "$IPV4_IPSET_NAME" "src" "$in_ctstate"
+
+			# Handle Outbound blocking or Outbound Audit/Alert rules based on BLOCK_OUTBOUND and OUTBOUND_ALERT_CUSTOM_RBL
+			if [ "${BLOCK_OUTBOUND:-0}" -eq 1 ]; then
+				log_info "> Outbound blocking ENABLED [ BLOCK_OUTBOUND=1 ]. Updating OUTBOUND DROP rules on [ $IPV4_IPSET_NAME ]"
+				iptables -F "$IPV4_IPTABLES_CHILD_CUSTOM_OUT_CHAIN" 2>/dev/null || true
+				add_iptables_child_rule "$IPV4_IPTABLES_PARENT_CUSTOM_OUT_CHAIN" "$IPV4_IPTABLES_CHILD_CUSTOM_OUT_CHAIN" "$IPV4_IPSET_NAME" "${IPTABLES_LOG_PREFIX}: " "$IPTABLES_LOG_LIMIT_RATE" "$IPTABLES_LOG_LIMIT_BURST" "LOG"
+				add_iptables_child_rule "$IPV4_IPTABLES_PARENT_CUSTOM_OUT_CHAIN" "$IPV4_IPTABLES_CHILD_CUSTOM_OUT_CHAIN" "$IPV4_IPSET_NAME" "" "" "" "$IPTABLES_RULE"
+				add_iptables_parent_rule "$IPV4_IPTABLES_PARENT_CUSTOM_OUT_CHAIN" "$IPV4_IPTABLES_CHILD_CUSTOM_OUT_CHAIN" "$IPV4_IPSET_NAME" "dst" ""
+			elif [ "${OUTBOUND_ALERT_CUSTOM_RBL:-1}" -eq 1 ]; then
+				log_info "> Outbound Audit/Alert mode ENABLED [ BLOCK_OUTBOUND=0, OUTBOUND_ALERT_CUSTOM_RBL=1 ]. Logging NEW outbound hits without blocking LAN."
+				iptables -F "$IPV4_IPTABLES_CHILD_CUSTOM_OUT_CHAIN" 2>/dev/null || true
+				add_iptables_child_rule "$IPV4_IPTABLES_PARENT_CUSTOM_OUT_CHAIN" "$IPV4_IPTABLES_CHILD_CUSTOM_OUT_CHAIN" "$IPV4_IPSET_NAME" "${IPTABLES_OUT_AUDIT_LOG_PREFIX:-CUSTRBL_OUT_ALERT}: " "5/minute" "5" "LOG"
+				add_iptables_parent_rule "$IPV4_IPTABLES_PARENT_CUSTOM_OUT_CHAIN" "$IPV4_IPTABLES_CHILD_CUSTOM_OUT_CHAIN" "$IPV4_IPSET_NAME" "dst" "NEW"
+			else
+				log_info "> Outbound blocking & alerting DISABLED. Cleaning OUTBOUND rules."
+				clean_iptables_rules "$IPV4_IPSET_NAME" "outbound_only" 2>/dev/null || true
+			fi
+			log_info "> Iptables rules have been created or checked for Ipset custom list [ $IPV4_IPSET_NAME ]."
 	fi
+	#
+	# Also ensure whitelisted IPs are purged from IPFire native sets
+	apply_whitelist_to_native_ipsets
 	#
 	# Checking or Updating iptables rules for inbound and outbound traffic on IPV6 Ipset custom list [ $IPV6_IPSET_NAME ]
 	if [ "$network_type" == "ipv6" ] || [ "$network_type" == "dual" ]
 		then
-						log_info "> Checking or updating Iptables CHILD rules for inbound and outbound traffic on IPV6 Ipset custom list [ $IPV6_IPSET_NAME ]"
-			add_iptables_child_rule "$IPV6_IPTABLES_PARENT_CUSTOM_IN_CHAIN" "$IPV6_IPTABLES_CHILD_CUSTOM_IN_CHAIN" "$IPV6_IPSET_NAME" "${IPTABLES_LOG_PREFIX}:" "$IPTABLES_LOG_LIMIT_RATE" "$IPTABLES_LOG_LIMIT_BURST" "LOG"
+			log_info "> Checking or updating Iptables CHILD rules for INBOUND traffic on IPV6 Ipset custom list [ $IPV6_IPSET_NAME ]"
+			add_iptables_child_rule "$IPV6_IPTABLES_PARENT_CUSTOM_IN_CHAIN" "$IPV6_IPTABLES_CHILD_CUSTOM_IN_CHAIN" "$IPV6_IPSET_NAME" "${IPTABLES_LOG_PREFIX}: " "$IPTABLES_LOG_LIMIT_RATE" "$IPTABLES_LOG_LIMIT_BURST" "LOG"
 			add_iptables_child_rule "$IPV6_IPTABLES_PARENT_CUSTOM_IN_CHAIN" "$IPV6_IPTABLES_CHILD_CUSTOM_IN_CHAIN" "$IPV6_IPSET_NAME" "" "" "" "$IPTABLES_RULE"
-			add_iptables_child_rule "$IPV6_IPTABLES_PARENT_CUSTOM_OUT_CHAIN" "$IPV6_IPTABLES_CHILD_CUSTOM_OUT_CHAIN" "$IPV6_IPSET_NAME" "${IPTABLES_LOG_PREFIX}:" "$IPTABLES_LOG_LIMIT_RATE" "$IPTABLES_LOG_LIMIT_BURST" "LOG"
-			add_iptables_child_rule "$IPV6_IPTABLES_PARENT_CUSTOM_OUT_CHAIN" "$IPV6_IPTABLES_CHILD_CUSTOM_OUT_CHAIN" "$IPV6_IPSET_NAME" "" "" "" "$IPTABLES_RULE"
-			#
-						log_info "> Checking or updating Iptables PARENT rules for inbound and outbound traffic on IPV6 Ipset custom list [ $IPV6_IPSET_NAME ]"
 			add_iptables_parent_rule "$IPV6_IPTABLES_PARENT_CUSTOM_IN_CHAIN" "$IPV6_IPTABLES_CHILD_CUSTOM_IN_CHAIN" "$IPV6_IPSET_NAME" "src"
-			add_iptables_parent_rule "$IPV6_IPTABLES_PARENT_CUSTOM_OUT_CHAIN" "$IPV6_IPTABLES_CHILD_CUSTOM_OUT_CHAIN" "$IPV6_IPSET_NAME" "dst"
-						log_info "> Iptables rules have been created or checked for Ipset custom list [ $IPV6_IPSET_NAME ]."
+
+			if [ "${BLOCK_OUTBOUND:-0}" -eq 1 ]; then
+				log_info "> Outbound blocking ENABLED [ BLOCK_OUTBOUND=1 ]. Updating OUTBOUND rules on [ $IPV6_IPSET_NAME ]"
+				add_iptables_child_rule "$IPV6_IPTABLES_PARENT_CUSTOM_OUT_CHAIN" "$IPV6_IPTABLES_CHILD_CUSTOM_OUT_CHAIN" "$IPV6_IPSET_NAME" "${IPTABLES_LOG_PREFIX}: " "$IPTABLES_LOG_LIMIT_RATE" "$IPTABLES_LOG_LIMIT_BURST" "LOG"
+				add_iptables_child_rule "$IPV6_IPTABLES_PARENT_CUSTOM_OUT_CHAIN" "$IPV6_IPTABLES_CHILD_CUSTOM_OUT_CHAIN" "$IPV6_IPSET_NAME" "" "" "" "$IPTABLES_RULE"
+				add_iptables_parent_rule "$IPV6_IPTABLES_PARENT_CUSTOM_OUT_CHAIN" "$IPV6_IPTABLES_CHILD_CUSTOM_OUT_CHAIN" "$IPV6_IPSET_NAME" "dst"
+			fi
+			log_info "> Iptables rules have been created or checked for Ipset custom list [ $IPV6_IPSET_NAME ]."
 	fi
 }
 #
 # Updating IPSET rules...
 update_ipset() {
-	log_info "> Recreating IPSET tables for $IPV4_IPSET_NAME and $IPV6_IPSET_NAME"
-	log_info "Calcul IPSET_MAX_ELEM and IPSET_HASH_SIZE based on $REFERENCE_FILE..."
+	log_info "> Updating IPSET tables for $IPV4_IPSET_NAME and $IPV6_IPSET_NAME (Atomic Swap Mode)"
+	log_info "Calculating IPSET_MAX_ELEM and IPSET_HASH_SIZE based on $REFERENCE_FILE..."
 	total_entries=$(grep -vP '^(#|$)' "$REFERENCE_FILE" | wc -l)
-	IPSET_MAX_ELEM=$((total_entries + 1000)) # Ajout d'une marge
+	IPSET_MAX_ELEM=$((total_entries + 10000)) # Safety margin
 	IPSET_HASH_SIZE=$(awk 'BEGIN{for(i=1;i<65536;i*=2)if(i>='$((IPSET_MAX_ELEM / 8))') {print i; break}}')
-	log_info "Found $total_entries entries into $REFERENCE_FILE...IPSET_MAX_ELEM value is: $IPSET_MAX_ELEM and IPSET_HASH_SIZE value is: $IPSET_HASH_SIZE"
-	# Recreate IPV4_IPSET
+	log_info "Found $total_entries entries in $REFERENCE_FILE. Setting maxelem=$IPSET_MAX_ELEM, hashsize=$IPSET_HASH_SIZE"
+
+	# Update IPV4_IPSET with Atomic Swap
 	if [ "$network_type" == "dual" ] || [ "$network_type" == "ipv4" ]; then
-		if ipset list "$IPV4_IPSET_NAME" &>/dev/null; then
-			log_info "> Destroying existing IPSET $IPV4_IPSET_NAME"			
-			# Clean up associated rules in iptables
-			log_info "Clean existing IPSET $IPV4_IPSET_NAME..."
-			clean_iptables_rules "$IPV4_IPSET_NAME"
-			
-			# Delete all
-			log_info "Flush $IPV4_IPSET_NAME..."
-			ipset flush "$IPV4_IPSET_NAME" &>/dev/null || true
-			log_info "Destroy $IPV4_IPSET_NAME..."
-			ipset destroy "$IPV4_IPSET_NAME" &>/dev/null || {
-				log_error "         - Failed to destroy $IPV4_IPSET_NAME. Ensure it is not in use by iptables."
-				exit 1
-			}
+		# Ensure primary set exists
+		if ! ipset list "$IPV4_IPSET_NAME" &>/dev/null; then
+			log_info "> Initial creation of IPSET $IPV4_IPSET_NAME..."
+			ipset create "$IPV4_IPSET_NAME" hash:net family inet hashsize $IPSET_HASH_SIZE maxelem $IPSET_MAX_ELEM >> "${LOG_FILE}" 2>&1
 		fi
-		log_info "> Creating IPSET $IPV4_IPSET_NAME. Command is: ipset create $IPV4_IPSET_NAME hash:net family inet hashsize $IPSET_HASH_SIZE maxelem $IPSET_MAX_ELEM"
-		ipset create $IPV4_IPSET_NAME hash:net family inet hashsize $IPSET_HASH_SIZE maxelem $IPSET_MAX_ELEM >> "${LOG_FILE}" 2>&1
-	fi
 
-	# Recreate IPV6_IPSET
-	if [ "$network_type" == "dual" ] || [ "$network_type" == "ipv6" ]; then
-		if ipset list "$IPV6_IPSET_NAME" &>/dev/null; then
-			log_info "> Destroying existing IPSET $IPV6_IPSET_NAME"
-			
-			# Clean up associated rules in iptables
-			log_info "Clean existing IPSET $IPV6_IPSET_NAME..."
-			clean_iptables_rules "$IPV6_IPSET_NAME"
-			
-			# Delete all
-			log_info "Flush $IPV6_IPSET_NAME..."
-			ipset flush "$IPV6_IPSET_NAME" &>/dev/null || true
-			log_info "Destroy $IPV6_IPSET_NAME..."
-			ipset destroy "$IPV6_IPSET_NAME" &>/dev/null || {
-				log_error "         - Failed to destroy $IPV6_IPSET_NAME. Ensure it is not in use by iptables."
-				exit 1
-			}
-		fi
-		log_info "> Creating IPSET $IPV6_IPSET_NAME. Command is: ipset create $IPV6_IPSET_NAME hash:net family inet hashsize $IPSET_HASH_SIZE maxelem $IPSET_MAX_ELEM"
-		ipset create $IPV6_IPSET_NAME hash:net family inet hashsize $IPSET_HASH_SIZE maxelem $IPSET_MAX_ELEM >> "${LOG_FILE}" 2>&1
-	fi
+		# Create temporary set for staging
+		local temp_ipv4_set="${IPV4_IPSET_NAME}_swap"
+		ipset flush "$temp_ipv4_set" &>/dev/null || true
+		ipset destroy "$temp_ipv4_set" &>/dev/null || true
+		log_info "> Creating staging swap set $temp_ipv4_set..."
+		ipset create "$temp_ipv4_set" hash:net family inet hashsize $IPSET_HASH_SIZE maxelem $IPSET_MAX_ELEM >> "${LOG_FILE}" 2>&1
 
-	# Add new IPs to IPSET tables from the REFERENCE_FILE
-	log_info "> Adding new IPs to $IPV4_IPSET_NAME and $IPV6_IPSET_NAME from the reference file"
-	total_lines=$(grep -vP '^(#|$)' "${REFERENCE_FILE}" | wc -l)
-	current_line=0
+		# Load entries into staging set
+		log_info "Fast-loading IPv4 addresses into $temp_ipv4_set using ipset restore..."
+		grep -vP '^(#|$)' "${REFERENCE_FILE}" | grep -v ':' | sed "s/^/add $temp_ipv4_set /" | ipset restore >> "${LOG_FILE}" 2>&1
 
-		if [ "$network_type" == "ipv6" ] || [ "$network_type" == "dual" ]; then
-		log_info "Fast-loading IPv6 addresses into $IPV6_IPSET_NAME using ipset restore..."
-		grep -vP '^(#|$)' "${REFERENCE_FILE}" | grep ':' | sed "s/^/add $IPV6_IPSET_NAME /" | ipset restore >> "${LOG_FILE}" 2>&1
-	fi
+		# Atomic swap (instantaneous transition, 0 downtime, iptables intact)
+		log_step "Executing zero-downtime ATOMIC SWAP from $temp_ipv4_set to $IPV4_IPSET_NAME..."
+		ipset swap "$temp_ipv4_set" "$IPV4_IPSET_NAME" >> "${LOG_FILE}" 2>&1
 
-	if [ "$network_type" == "ipv4" ] || [ "$network_type" == "dual" ]; then
-		log_info "Fast-loading IPv4 addresses into $IPV4_IPSET_NAME using ipset restore..."
-		grep -vP '^(#|$)' "${REFERENCE_FILE}" | grep -v ':' | sed "s/^/add $IPV4_IPSET_NAME /" | ipset restore >> "${LOG_FILE}" 2>&1
-	fi
+		# Destroy staging set
+		ipset destroy "$temp_ipv4_set" &>/dev/null || true
 
-	# Save IPSET tables to files (optional, can be omitted)
-	if [ "$network_type" == "ipv4" ] || [ "$network_type" == "dual" ]; then
-		log_info "> Save IPSET name [ $IPV4_IPSET_NAME ] to IPSET file [ ${IPV4_IPSET_SAVE_FILE} ]"
+		# Save state
+		log_info "> Saving updated IPSET to ${IPV4_IPSET_SAVE_FILE}..."
 		ipset save "$IPV4_IPSET_NAME" > "$IPV4_IPSET_SAVE_FILE" 2>> "${LOG_FILE}"
 	fi
 
-	if [ "$network_type" == "ipv6" ] || [ "$network_type" == "dual" ]; then
-		log_info "> Save IPSET name [ $IPV6_IPSET_NAME ] to IPSET file [ ${IPV6_IPSET_SAVE_FILE} ]"
+	# Update IPV6_IPSET with Atomic Swap
+	if [ "$network_type" == "dual" ] || [ "$network_type" == "ipv6" ]; then
+		if ! ipset list "$IPV6_IPSET_NAME" &>/dev/null; then
+			log_info "> Initial creation of IPSET $IPV6_IPSET_NAME..."
+			ipset create "$IPV6_IPSET_NAME" hash:net family inet6 hashsize $IPSET_HASH_SIZE maxelem $IPSET_MAX_ELEM >> "${LOG_FILE}" 2>&1
+		fi
+
+		local temp_ipv6_set="${IPV6_IPSET_NAME}_swap"
+		ipset flush "$temp_ipv6_set" &>/dev/null || true
+		ipset destroy "$temp_ipv6_set" &>/dev/null || true
+		log_info "> Creating staging swap set $temp_ipv6_set..."
+		ipset create "$temp_ipv6_set" hash:net family inet6 hashsize $IPSET_HASH_SIZE maxelem $IPSET_MAX_ELEM >> "${LOG_FILE}" 2>&1
+
+		log_info "Fast-loading IPv6 addresses into $temp_ipv6_set using ipset restore..."
+		grep -vP '^(#|$)' "${REFERENCE_FILE}" | grep ':' | sed "s/^/add $temp_ipv6_set /" | ipset restore >> "${LOG_FILE}" 2>&1
+
+		log_step "Executing zero-downtime ATOMIC SWAP from $temp_ipv6_set to $IPV6_IPSET_NAME..."
+		ipset swap "$temp_ipv6_set" "$IPV6_IPSET_NAME" >> "${LOG_FILE}" 2>&1
+
+		ipset destroy "$temp_ipv6_set" &>/dev/null || true
+
+		log_info "> Saving updated IPSET to ${IPV6_IPSET_SAVE_FILE}..."
 		ipset save "$IPV6_IPSET_NAME" > "$IPV6_IPSET_SAVE_FILE" 2>> "${LOG_FILE}"
 	fi
 
-	log_info "> IPSET tables for $IPV4_IPSET_NAME and $IPV6_IPSET_NAME have been recreated and updated."
+	log_info "> IPSET tables for $IPV4_IPSET_NAME and $IPV6_IPSET_NAME updated cleanly without dropping rules."
 	log_info "> Checking or updating IPTABLES rules."
 	check_update_iptables_rules
 	email_to_send=true
@@ -1195,17 +1434,547 @@ implement_ips_from_file() {
 	fi
 }
 #
+# Resolve internal LAN IP to hostname via /var/ipfire/main/hosts, /var/ipfire/dhcp/fixleases, DHCP leases, or getent
+resolve_lan_host() {
+	local ip="$1"
+	local h=""
+	if [ -f /var/ipfire/main/hosts ]; then
+		h=$(awk -F',' -v ip="$ip" '$1=="on" && $2==ip && $3!="" {print $3; exit}' /var/ipfire/main/hosts 2>/dev/null)
+	fi
+	if [ -z "$h" ] && [ -f /var/ipfire/dhcp/fixleases ]; then
+		h=$(awk -F',' -v ip="$ip" '$2==ip && $7!="" {print $7; exit}' /var/ipfire/dhcp/fixleases 2>/dev/null)
+	fi
+	if [ -z "$h" ] && [ -f /var/state/dhcp/dhcpd.leases ]; then
+		h=$(awk -v ip="$ip" '$1=="lease" && $2==ip {in_lease=1} in_lease && $1=="client-hostname" {gsub(/[";]/,"",$2); name=$2} in_lease && $1=="}" {in_lease=0} END {print name}' /var/state/dhcp/dhcpd.leases 2>/dev/null)
+	fi
+	if [ -z "$h" ]; then
+		h=$(getent hosts "$ip" 2>/dev/null | awk '{print $2; exit}')
+	fi
+	echo "${h:-Inconnu}"
+}
+#
+# Quick reverse DNS lookup for external IP (1s timeout)
+resolve_ext_host() {
+	local ip="$1"
+	local ptr=""
+	ptr=$(timeout 1 host -W 1 "$ip" 2>/dev/null | awk '/domain name pointer/ {sub(/\.$/, "", $NF); print $NF; exit}')
+	echo "${ptr:--}"
+}
+#
+# Outbound LAN -> RBL Anti-Storm Digest Alert (-a)
+run_outbound_alert_check() {
+	log_step "Running Outbound LAN -> RBL Alert Check (-a)..."
+	local syslog_path="${SYSLOG_FILE:-/var/log/messages}"
+	local state_file="${OUTBOUND_ALERT_STATE_FILE:-${REPORTS_DIR}/outbound_alert_cooldown.state}"
+	local lastrun_file="${OUTBOUND_ALERT_LASTRUN_FILE:-${REPORTS_DIR}/outbound_alert_lastrun.state}"
+	local cooldown="${OUTBOUND_ALERT_COOLDOWN:-43200}"
+	local min_interval="${OUTBOUND_ALERT_MIN_INTERVAL:-900}"
+	local now_ts=$(date +%s)
+
+	mkdir -p "${REPORTS_DIR}" "${TEMP_RBL_DIR}"
+	touch "$state_file"
+
+	# Check global minimum interval between two alert digest emails
+	if [ -f "$lastrun_file" ]; then
+		local last_sent=$(cat "$lastrun_file" 2>/dev/null || echo 0)
+		if (( now_ts - last_sent < min_interval )); then
+			log_info "Global alert interval (${min_interval}s) not yet elapsed. Exiting."
+			return 0
+		fi
+	fi
+
+	# Prune expired entries (> cooldown) from state_file
+	awk -v now="$now_ts" -v cd="$cooldown" '$1 + cd > now {print $0}' "$state_file" > "${state_file}.tmp" && mv "${state_file}.tmp" "$state_file"
+
+	# Build regex pattern based on enabled options
+	local pattern=""
+	if [ "${OUTBOUND_ALERT_CUSTOM_RBL:-1}" -eq 1 ] && [ "${OUTBOUND_ALERT_NATIVE_IPBLOCKLIST:-1}" -eq 1 ]; then
+		pattern="(${IPTABLES_OUT_AUDIT_LOG_PREFIX:-CUSTRBL_OUT_ALERT}|BLKLST_[A-Za-z0-9_]+).*OUT=ppp0"
+	elif [ "${OUTBOUND_ALERT_CUSTOM_RBL:-1}" -eq 1 ]; then
+		pattern="${IPTABLES_OUT_AUDIT_LOG_PREFIX:-CUSTRBL_OUT_ALERT}.*OUT=ppp0"
+	elif [ "${OUTBOUND_ALERT_NATIVE_IPBLOCKLIST:-1}" -eq 1 ]; then
+		pattern="BLKLST_[A-Za-z0-9_]+.*OUT=ppp0"
+	else
+		log_info "Both OUTBOUND_ALERT_CUSTOM_RBL and OUTBOUND_ALERT_NATIVE_IPBLOCKLIST are 0. Nothing to check."
+		return 0
+	fi
+
+	local raw_hits="${TEMP_RBL_DIR}/outbound_hits_agg.txt"
+	local offset_file="${REPORTS_DIR}/outbound_alert_offset.state"
+	local cur_inode=$(stat -c '%i' "$syslog_path" 2>/dev/null || echo 0)
+	local cur_lines=$(wc -l < "$syslog_path" 2>/dev/null || echo 0)
+	local start_line=1
+	if [ -f "$offset_file" ]; then
+		local prev_inode prev_lines
+		read -r prev_inode prev_lines < "$offset_file" 2>/dev/null || true
+		if [ "$cur_inode" = "$prev_inode" ] && [ "${cur_lines:-0}" -ge "${prev_lines:-0}" ]; then
+			start_line=$((prev_lines + 1))
+		fi
+	fi
+	echo "${cur_inode} ${cur_lines}" > "$offset_file"
+
+	if [ "$start_line" -gt "$cur_lines" ]; then
+		log_info "No new lines in $syslog_path since last check."
+		return 0
+	fi
+
+	tail -n +"$start_line" "$syslog_path" 2>/dev/null | grep -E "$pattern" 2>/dev/null | awk '
+	{
+		rbl="CustomRBL"; src=""; dst=""; proto=""; dpt="-"; iface="-";
+		for(i=1;i<=NF;i++) {
+			if ($i ~ /^BLKLST_/) { rbl=$i; sub(/:$/, "", rbl) }
+			else if ($i ~ /^CUSTRBL_OUT_ALERT/) { rbl="CustomRBLIntegrator_V4" }
+			else if ($i ~ /^IN=/) { iface=substr($i,4) }
+			else if ($i ~ /^SRC=/) { src=substr($i,5) }
+			else if ($i ~ /^DST=/) { dst=substr($i,5) }
+			else if ($i ~ /^PROTO=/) { proto=substr($i,7) }
+			else if ($i ~ /^DPT=/) { dpt=substr($i,5) }
+		}
+		if (src != "" && dst != "") {
+			key = rbl "|" iface "|" src "|" dst "|" proto "|" dpt
+			cnt[key]++
+			last_time[key] = $1 " " $2 " " $3
+		}
+	}
+	END {
+		for (k in cnt) {
+			print cnt[k] "|" k "|" last_time[k]
+		}
+	}' | sort -t'|' -k1,1nr > "$raw_hits"
+
+	if [ ! -s "$raw_hits" ]; then
+		log_info "No outbound LAN -> RBL hits found in $syslog_path."
+		return 0
+	fi
+
+	# Filter out pairs already in cooldown state_file
+	local new_alerts_rows=""
+	local new_alerts_count=0
+	while IFS='|' read -r count rbl iface src dst proto dpt ltime; do
+		[ -z "$src" ] && continue
+		local pair_key="${rbl}_${src}_${dst}"
+		if grep -q " ${pair_key}$" "$state_file" 2>/dev/null; then
+			continue
+		fi
+		# Record in state file with current timestamp
+		echo "${now_ts} ${pair_key}" >> "$state_file"
+		((new_alerts_count++))
+
+		local lan_name=$(resolve_lan_host "$src")
+		local ext_ptr=$(resolve_ext_host "$dst")
+		local action_badge="<span style='background:#fef3c7;color:#92400e;padding:3px 8px;border-radius:12px;font-size:11px;font-weight:bold;'>Audit (Autorisé)</span>"
+		if [[ "$rbl" == BLKLST_* ]]; then
+			action_badge="<span style='background:#fee2e2;color:#991b1b;padding:3px 8px;border-radius:12px;font-size:11px;font-weight:bold;'>Bloqué (DROP)</span>"
+		fi
+		new_alerts_rows+="<tr>
+			<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;word-break:break-word;overflow-wrap:anywhere;'><span class='m-lbl' style='display:none;'>Poste LAN : </span><strong>${src}</strong><br><span style='color:#64748b;font-size:11px;'>${lan_name} (${iface:-local})</span></td>
+			<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;font-family:monospace;word-break:break-word;overflow-wrap:anywhere;'><span class='m-lbl' style='display:none;'>IP Cible : </span><strong>${dst}</strong><br><span style='color:#64748b;font-size:11px;font-family:sans-serif;'>${ext_ptr}</span></td>
+			<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:center;font-size:12px;font-family:monospace;'><span class='m-lbl' style='display:none;'>Port : </span>${proto}/${dpt}</td>
+			<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;font-weight:600;color:#1e293b;word-break:break-word;overflow-wrap:anywhere;'><span class='m-lbl' style='display:none;'>Liste RBL : </span>${rbl}</td>
+			<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:center;'><span class='m-lbl' style='display:none;'>Action : </span>${action_badge}</td>
+			<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:bold;font-family:monospace;'><span class='m-lbl' style='display:none;'>Hits : </span>${count}</td>
+		</tr>"
+	done < "$raw_hits"
+
+	if [ "$new_alerts_count" -eq 0 ]; then
+		log_info "All detected outbound LAN -> RBL hits are already within their $((cooldown / 3600))h cooldown window. No email sent."
+		return 0
+	fi
+
+	echo "$now_ts" > "$lastrun_file"
+
+	if [ -z "$ADMIN_MAIL" ]; then
+		log_info "ADMIN_MAIL is empty. Skipping outbound alert email."
+		return 0
+	fi
+
+	local host_name=$(hostname)
+	local run_date=$(date '+%d/%m/%Y à %H:%M:%S')
+	local subject="⚠️ [ALERTE RBL SORTANT] $(hostname -s) — ${new_alerts_count} flux LAN vers IP(s) blacklistée(s)"
+
+	{
+		echo "From: $ADMIN_MAIL"
+		echo "To: $ADMIN_MAIL"
+		echo "Subject: $subject"
+		echo "MIME-Version: 1.0"
+		echo "Content-Type: text/html; charset=UTF-8"
+		echo ""
+		cat << EOF
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>$subject</title>
+<style>
+  body { -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%; }
+  .rbl-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  .rbl-table td, .rbl-table th { word-break: break-word; overflow-wrap: anywhere; }
+  @media only screen and (max-width: 640px) {
+    body { padding: 8px !important; }
+    .mail-wrap { border-radius: 8px !important; }
+    .mail-head, .mail-body, .mail-foot { padding: 14px 12px !important; }
+    .mail-title { font-size: 17px !important; line-height: 1.3 !important; }
+    .rbl-table { border: 0 !important; display: block !important; width: 100% !important; }
+    .rbl-table thead { display: none !important; }
+    .rbl-table tbody { display: block !important; width: 100% !important; }
+    .rbl-table tr { display: block !important; background: #f8fafc !important; border: 1px solid #cbd5e1 !important; border-radius: 8px !important; padding: 10px 12px !important; margin-bottom: 10px !important; }
+    .rbl-table td { display: block !important; width: auto !important; padding: 4px 0 !important; border: 0 !important; text-align: left !important; font-size: 13px !important; }
+    .m-lbl { display: inline-block !important; color: #64748b !important; font-family: -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif !important; font-size: 11px !important; font-weight: 700 !important; text-transform: uppercase !important; margin-right: 4px !important; }
+  }
+</style>
+</head>
+<body style="margin:0;padding:20px;background-color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#334155;">
+<div class="mail-wrap" style="max-width:760px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;box-shadow:0 4px 6px rgba(0,0,0,0.08);border:1px solid #e2e8f0;">
+  <div class="mail-head" style="background:#d97706;padding:22px 24px;color:#ffffff;">
+    <div style="display:inline-block;background:rgba(255,255,255,0.22);padding:4px 10px;border-radius:20px;font-size:11px;font-weight:bold;margin-bottom:6px;">
+      🚨 DÉTECTION TRAFIC LAN SORTANT VERS RBL (COOLDOWN $((cooldown / 3600))H ANTI-TEMPÊTE)
+    </div>
+    <h1 class="mail-title" style="margin:0;font-size:20px;font-weight:700;">Alerte de Supervision RBL Sortante — ${host_name}</h1>
+    <p style="margin:6px 0 0 0;font-size:13px;opacity:0.92;">Détection du ${run_date} &bull; ${new_alerts_count} nouveau(x) couple(s) Poste LAN &rarr; IP RBL</p>
+  </div>
+  <div class="mail-body" style="padding:18px 24px;">
+    <div style="background:#fffbeb;border-left:4px solid #f59e0b;padding:12px 14px;border-radius:4px;font-size:12px;color:#92400e;margin-bottom:16px;word-break:break-word;overflow-wrap:anywhere;">
+      <strong>💡 Guide d'analyse rapide :</strong><br>
+      &bull; <strong>1 seul poste interne</strong> vers un port inhabituel ou une liste C2 (<code>FEODO</code>, <code>EMERGING</code>, <code>AbuseIPDB</code>) : suspicion de <strong>machine infectée / adware</strong> &rarr; contrôler le poste.<br>
+      &bull; <strong>Plusieurs postes internes</strong> vers la même IP sur <code>TCP/443</code> : probable <strong>faux positif Cloud/CDN</strong> &rarr; ajouter l'IP dans <code>/opt/CustomRBLIntegrator/whitelist.txt</code> puis lancer <code>/opt/CustomRBLIntegrator/CustomRBLIntegrator.sh -i</code>.
+    </div>
+    <table class="rbl-table" style="width:100%;border-collapse:collapse;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;">
+      <thead>
+        <tr style="background:#f8fafc;color:#475569;text-align:left;font-size:12px;">
+          <th style="padding:10px;border-bottom:2px solid #cbd5e1;width:23%;">Poste Interne (LAN)</th>
+          <th style="padding:10px;border-bottom:2px solid #cbd5e1;width:25%;">IP Externe Cible (PTR)</th>
+          <th style="padding:10px;border-bottom:2px solid #cbd5e1;text-align:center;width:11%;">Port</th>
+          <th style="padding:10px;border-bottom:2px solid #cbd5e1;width:20%;">Liste RBL</th>
+          <th style="padding:10px;border-bottom:2px solid #cbd5e1;text-align:center;width:14%;">Action</th>
+          <th style="padding:10px;border-bottom:2px solid #cbd5e1;text-align:right;width:7%;">Hits</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${new_alerts_rows}
+      </tbody>
+    </table>
+  </div>
+  <div class="mail-foot" style="background:#f8fafc;padding:12px 24px;border-top:1px solid #e2e8f0;font-size:11px;color:#94a3b8;text-align:center;">
+    CustomRBLIntegrator v0.4 &bull; Anti-Storm Cooldown actif ($((cooldown / 3600))h par couple IP) &bull; ${host_name}
+  </div>
+</div>
+</body>
+</html>
+EOF
+	} > "${TMPMAILFILE}"
+
+	sendmail -f "$ADMIN_MAIL" -t < "${TMPMAILFILE}"
+	rm -f "${TMPMAILFILE}"
+	log_result "Outbound Alert Digest email sent for $new_alerts_count new LAN -> RBL event(s)."
+}
+#
+# Daily 24h HTML Security & RBL Investigation Report (-d)
+run_daily_investigation_report() {
+	log_step "Generating 24h Daily HTML Security & RBL Investigation Report (-d)..."
+	local syslog_path="${SYSLOG_FILE:-/var/log/messages}"
+	local host_name=$(hostname)
+	local run_date=$(date '+%d/%m/%Y à %H:%M')
+	local file_date=$(date '+%Y-%m-%d')
+	local html_report_file="${REPORTS_DIR}/daily_report_${file_date}.html"
+
+	mkdir -p "${REPORTS_DIR}" "${TEMP_RBL_DIR}"
+
+	local entries_v4=$(ipset list "$IPV4_IPSET_NAME" 2>/dev/null | awk '/^Number of entries:/ {print $4}')
+	entries_v4=${entries_v4:-0}
+	local native_entries=$(ipset list 2>/dev/null | awk -v custom="$IPV4_IPSET_NAME" '/^Name:/ {n=$2} /^Number of entries:/ && n!=custom {sum+=$4} END {print sum+0}')
+
+	# 1. Outbound LAN -> RBL analysis
+	local out_agg="${TEMP_RBL_DIR}/daily_out.txt"
+	grep -E "(${IPTABLES_OUT_AUDIT_LOG_PREFIX:-CUSTRBL_OUT_ALERT}|BLKLST_[A-Za-z0-9_]+).*OUT=ppp0" "$syslog_path" 2>/dev/null | awk '
+	{
+		rbl="CustomRBL"; src=""; dst=""; proto=""; dpt="-"; iface="-";
+		for(i=1;i<=NF;i++) {
+			if ($i ~ /^BLKLST_/) { rbl=$i; sub(/:$/, "", rbl) }
+			else if ($i ~ /^CUSTRBL_OUT_ALERT/) { rbl="CustomRBLIntegrator_V4" }
+			else if ($i ~ /^IN=/) { iface=substr($i,4) }
+			else if ($i ~ /^SRC=/) { src=substr($i,5) }
+			else if ($i ~ /^DST=/) { dst=substr($i,5) }
+			else if ($i ~ /^PROTO=/) { proto=substr($i,7) }
+			else if ($i ~ /^DPT=/) { dpt=substr($i,5) }
+		}
+		if (src != "" && dst != "") {
+			key = rbl "|" iface "|" src "|" dst "|" proto "|" dpt
+			cnt[key]++
+			dst_hosts[dst, src] = 1
+		}
+	}
+	END {
+		for (d_s in dst_hosts) {
+			split(d_s, arr, SUBSEP)
+			dst_unique_srcs[arr[1]]++
+		}
+		for (k in cnt) {
+			split(k, f, "|")
+			dst_ip = f[4]
+			print cnt[k] "|" k "|" dst_unique_srcs[dst_ip]
+		}
+	}' | sort -t'|' -k1,1nr > "$out_agg"
+
+	local total_out_hits=$(awk -F'|' '{s+=$1} END {print s+0}' "$out_agg")
+	local unique_lan_srcs=$(awk -F'|' '{print $4}' "$out_agg" | sort -u | wc -l)
+
+	local out_rows=""
+	if [ -s "$out_agg" ]; then
+		while IFS='|' read -r cnt rbl iface src dst proto dpt uniq_srcs; do
+			[ -z "$src" ] && continue
+			local lan_name=$(resolve_lan_host "$src")
+			local ext_ptr=$(resolve_ext_host "$dst")
+			local verdict="<span style='background:#fee2e2;color:#991b1b;padding:3px 7px;border-radius:10px;font-size:11px;font-weight:bold;'>🚨 Poste isolé (1 PC)</span>"
+			if [ "${uniq_srcs:-1}" -ge 3 ] && [[ "$dpt" =~ ^(80|443)$ ]]; then
+				verdict="<span style='background:#e0f2fe;color:#0369a1;padding:3px 7px;border-radius:10px;font-size:11px;font-weight:bold;'>🔍 Faux positif probable (${uniq_srcs} PCs)</span>"
+			elif [ "${uniq_srcs:-1}" -ge 2 ]; then
+				verdict="<span style='background:#fef3c7;color:#92400e;padding:3px 7px;border-radius:10px;font-size:11px;font-weight:bold;'>⚠️ ${uniq_srcs} PCs concernés</span>"
+			fi
+			out_rows+="<tr>
+				<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;word-break:break-word;overflow-wrap:anywhere;'><span class='m-lbl' style='display:none;'>Poste LAN : </span><strong>${src}</strong><br><span style='color:#64748b;font-size:11px;'>${lan_name} (${iface:-local})</span></td>
+				<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;font-family:monospace;word-break:break-word;overflow-wrap:anywhere;'><span class='m-lbl' style='display:none;'>IP Cible : </span><strong>${dst}</strong><br><span style='color:#64748b;font-size:11px;font-family:sans-serif;'>${ext_ptr}</span></td>
+				<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:center;font-size:12px;font-family:monospace;'><span class='m-lbl' style='display:none;'>Port : </span>${proto}/${dpt}</td>
+				<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;font-weight:600;word-break:break-word;overflow-wrap:anywhere;'><span class='m-lbl' style='display:none;'>Liste RBL : </span>${rbl}</td>
+				<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:center;'><span class='m-lbl' style='display:none;'>Diagnostic : </span>${verdict}</td>
+				<td style='padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:bold;font-family:monospace;'><span class='m-lbl' style='display:none;'>Hits : </span>${cnt}</td>
+			</tr>"
+		done < <(head -n 25 "$out_agg")
+	else
+		out_rows="<tr><td colspan='6' class='rbl-empty' style='padding:14px;text-align:center;color:#059669;font-weight:600;'>✅ Aucune tentative de connexion sortante du LAN vers une IP RBL détectée dans les journaux.</td></tr>"
+	fi
+
+	# 2. Inbound Attacks Blocked Breakdown by RBL + Top 15 Attackers
+	local in_rbl_agg="${TEMP_RBL_DIR}/daily_in_rbl.txt"
+	local in_ips_agg="${TEMP_RBL_DIR}/daily_in_ips.txt"
+	grep -E "(${IPTABLES_LOG_PREFIX:-CUSTRBLINTEGR_BLOCK}|BLKLST_[A-Za-z0-9_]+).*IN=ppp0" "$syslog_path" 2>/dev/null | awk '
+	{
+		rbl="CustomRBLIntegrator_V4"; src=""; proto=""; dpt="-";
+		for(i=1;i<=NF;i++) {
+			if ($i ~ /^BLKLST_/) { rbl=$i; sub(/:$/, "", rbl) }
+			else if ($i ~ /^CUSTRBLINTEGR_BLOCK/) { rbl="CustomRBLIntegrator_V4" }
+			else if ($i ~ /^SRC=/) { src=substr($i,5) }
+			else if ($i ~ /^PROTO=/) { proto=substr($i,7) }
+			else if ($i ~ /^DPT=/) { dpt=substr($i,5) }
+		}
+		if (src != "") {
+			rbl_cnt[rbl]++
+			rbl_uniq[rbl, src] = 1
+			ip_cnt[src "|" rbl "|" proto "/" dpt]++
+		}
+	}
+	END {
+		for (r_s in rbl_uniq) {
+			split(r_s, a, SUBSEP)
+			rbl_u_cnt[a[1]]++
+		}
+		for (r in rbl_cnt) {
+			print "RBL|" rbl_cnt[r] "|" r "|" rbl_u_cnt[r]
+		}
+		for (ik in ip_cnt) {
+			print "IP|" ip_cnt[ik] "|" ik
+		}
+	}' > "${TEMP_RBL_DIR}/daily_in_all.txt"
+
+	grep "^RBL|" "${TEMP_RBL_DIR}/daily_in_all.txt" | cut -d'|' -f2- | sort -t'|' -k1,1nr > "$in_rbl_agg"
+	grep "^IP|" "${TEMP_RBL_DIR}/daily_in_all.txt" | cut -d'|' -f2- | sort -t'|' -k1,1nr | head -n 15 > "$in_ips_agg"
+
+	local total_in_blocks=$(awk -F'|' '{s+=$1} END {print s+0}' "$in_rbl_agg")
+
+	local in_rbl_rows=""
+	if [ -s "$in_rbl_agg" ]; then
+		while IFS='|' read -r cnt rbl uips; do
+			in_rbl_rows+="<tr>
+				<td style='padding:8px 12px;border-bottom:1px solid #e2e8f0;font-weight:600;color:#1e293b;word-break:break-word;overflow-wrap:anywhere;'><span class='m-lbl' style='display:none;'>Liste RBL : </span>${rbl}</td>
+				<td style='padding:8px 12px;border-bottom:1px solid #e2e8f0;text-align:right;font-family:monospace;'><span class='m-lbl' style='display:none;'>IPs uniques : </span>${uips}</td>
+				<td style='padding:8px 12px;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:bold;font-family:monospace;color:#dc2626;'><span class='m-lbl' style='display:none;'>Paquets bloqués : </span>${cnt}</td>
+			</tr>"
+		done < "$in_rbl_agg"
+	else
+		in_rbl_rows="<tr><td colspan='3' class='rbl-empty' style='padding:12px;text-align:center;color:#64748b;'>Aucun blocage entrant journalisé.</td></tr>"
+	fi
+
+	local in_ip_rows=""
+	if [ -s "$in_ips_agg" ]; then
+		while IFS='|' read -r cnt src rbl port; do
+			local ptr=$(resolve_ext_host "$src")
+			in_ip_rows+="<tr>
+				<td style='padding:7px 10px;border-bottom:1px solid #e2e8f0;font-family:monospace;font-size:12px;word-break:break-word;overflow-wrap:anywhere;'><span class='m-lbl' style='display:none;'>IP Attaquante : </span><strong>${src}</strong> <span style='color:#64748b;font-family:sans-serif;font-size:11px;'>(${ptr})</span></td>
+				<td style='padding:7px 10px;border-bottom:1px solid #e2e8f0;text-align:center;font-family:monospace;font-size:12px;'><span class='m-lbl' style='display:none;'>Port : </span>${port}</td>
+				<td style='padding:7px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;word-break:break-word;overflow-wrap:anywhere;'><span class='m-lbl' style='display:none;'>Liste RBL : </span>${rbl}</td>
+				<td style='padding:7px 10px;border-bottom:1px solid #e2e8f0;text-align:right;font-weight:bold;font-family:monospace;'><span class='m-lbl' style='display:none;'>Tentatives : </span>${cnt}</td>
+			</tr>"
+		done < "$in_ips_agg"
+	fi
+
+	local subject="📊 [RAPPORT RBL JOURNALIER] $(hostname -s) — ${total_in_blocks} attaques bloquées | ${total_out_hits} alertes LAN (${file_date})"
+
+	cat << EOF > "$html_report_file"
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>$subject</title>
+<style>
+  body { -webkit-text-size-adjust: 100%; -ms-text-size-adjust: 100%; }
+  .rbl-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  .rbl-table td, .rbl-table th { word-break: break-word; overflow-wrap: anywhere; }
+  @media only screen and (max-width: 640px) {
+    body { padding: 8px !important; }
+    .mail-wrap { border-radius: 8px !important; }
+    .mail-head, .mail-sec, .mail-foot { padding: 14px 12px !important; }
+    .mail-title { font-size: 18px !important; line-height: 1.3 !important; }
+    .kpi-table, .kpi-table tbody, .kpi-table tr { display: block !important; width: 100% !important; }
+    .kpi-cell { display: inline-block !important; width: 49% !important; box-sizing: border-box !important; vertical-align: top !important; }
+    .rbl-table { border: 0 !important; display: block !important; width: 100% !important; }
+    .rbl-table thead { display: none !important; }
+    .rbl-table tbody { display: block !important; width: 100% !important; }
+    .rbl-table tr { display: block !important; background: #f8fafc !important; border: 1px solid #cbd5e1 !important; border-radius: 8px !important; padding: 10px 12px !important; margin-bottom: 10px !important; }
+    .rbl-table td { display: block !important; width: auto !important; padding: 4px 0 !important; border: 0 !important; text-align: left !important; font-size: 13px !important; }
+    .rbl-table td.rbl-empty { text-align: center !important; }
+    .m-lbl { display: inline-block !important; color: #64748b !important; font-family: -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif !important; font-size: 11px !important; font-weight: 700 !important; text-transform: uppercase !important; margin-right: 4px !important; }
+  }
+</style>
+</head>
+<body style="margin:0;padding:20px;background-color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#334155;">
+<div class="mail-wrap" style="max-width:780px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;box-shadow:0 4px 6px rgba(0,0,0,0.08);border:1px solid #e2e8f0;">
+  <div class="mail-head" style="background:#1e293b;padding:24px;color:#ffffff;">
+    <div style="display:inline-block;background:#3b82f6;padding:4px 10px;border-radius:20px;font-size:11px;font-weight:bold;margin-bottom:8px;">
+      🛡️ RAPPORT D'INVESTIGATION QUOTIDIEN RBL &amp; IPBLOCKLIST
+    </div>
+    <h1 class="mail-title" style="margin:0;font-size:22px;font-weight:700;">Bilan de Sécurité RBL — ${host_name}</h1>
+    <p style="margin:6px 0 0 0;font-size:13px;opacity:0.85;">Généré le ${run_date} &bull; Analyse combinée CustomRBLIntegrator v0.4 + RBL Natives IPFire</p>
+  </div>
+
+  <!-- KPI Cards -->
+  <div class="mail-sec" style="padding:20px 24px 10px 24px;">
+    <table class="kpi-table" style="width:100%;border-collapse:collapse;">
+      <tr>
+        <td class="kpi-cell" style="width:25%;padding:5px;">
+          <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;text-align:center;">
+            <div style="font-size:10px;text-transform:uppercase;color:#64748b;font-weight:bold;">IPs Custom RBL</div>
+            <div style="font-size:20px;font-weight:800;color:#0f172a;margin-top:4px;">${entries_v4}</div>
+          </div>
+        </td>
+        <td class="kpi-cell" style="width:25%;padding:5px;">
+          <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;text-align:center;">
+            <div style="font-size:10px;text-transform:uppercase;color:#64748b;font-weight:bold;">IPs RBL Natives</div>
+            <div style="font-size:20px;font-weight:800;color:#0f172a;margin-top:4px;">${native_entries}</div>
+          </div>
+        </td>
+        <td class="kpi-cell" style="width:25%;padding:5px;">
+          <div style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:12px;text-align:center;">
+            <div style="font-size:10px;text-transform:uppercase;color:#991b1b;font-weight:bold;">Attaques Entrantes</div>
+            <div style="font-size:20px;font-weight:800;color:#dc2626;margin-top:4px;">${total_in_blocks}</div>
+          </div>
+        </td>
+        <td class="kpi-cell" style="width:25%;padding:5px;">
+          <div style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:12px;text-align:center;">
+            <div style="font-size:10px;text-transform:uppercase;color:#92400e;font-weight:bold;">Hits Sortants LAN</div>
+            <div style="font-size:20px;font-weight:800;color:#d97706;margin-top:4px;">${total_out_hits} <span style="font-size:11px;font-weight:normal;">(${unique_lan_srcs} PC)</span></div>
+          </div>
+        </td>
+      </tr>
+    </table>
+  </div>
+
+  <!-- Section 1: Outbound LAN -> RBL -->
+  <div class="mail-sec" style="padding:12px 24px;">
+    <h3 style="margin:0 0 10px 0;font-size:15px;color:#0f172a;">🔎 1. Connexions SORTANTES du LAN vers des IPs Blacklistées (Diagnostic Machines &amp; Faux Positifs)</h3>
+    <table class="rbl-table" style="width:100%;border-collapse:collapse;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;">
+      <thead>
+        <tr style="background:#f1f5f9;color:#475569;text-align:left;font-size:12px;">
+          <th style="padding:9px 10px;border-bottom:2px solid #cbd5e1;width:22%;">Poste Interne (LAN)</th>
+          <th style="padding:9px 10px;border-bottom:2px solid #cbd5e1;width:24%;">IP Externe (PTR)</th>
+          <th style="padding:9px 10px;border-bottom:2px solid #cbd5e1;text-align:center;width:11%;">Port</th>
+          <th style="padding:9px 10px;border-bottom:2px solid #cbd5e1;width:19%;">Liste RBL</th>
+          <th style="padding:9px 10px;border-bottom:2px solid #cbd5e1;text-align:center;width:17%;">Diagnostic Automatique</th>
+          <th style="padding:9px 10px;border-bottom:2px solid #cbd5e1;text-align:right;width:7%;">Hits</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${out_rows}
+      </tbody>
+    </table>
+  </div>
+
+  <!-- Section 2: Inbound Breakdown by RBL -->
+  <div class="mail-sec" style="padding:12px 24px;">
+    <h3 style="margin:0 0 10px 0;font-size:15px;color:#0f172a;">🛡️ 2. Répartition des Attaques ENTRANTES Bloquées par Liste RBL (WAN ppp0)</h3>
+    <table class="rbl-table" style="width:100%;border-collapse:collapse;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;font-size:13px;">
+      <thead>
+        <tr style="background:#f1f5f9;color:#475569;text-align:left;">
+          <th style="padding:9px 12px;border-bottom:2px solid #cbd5e1;width:52%;">Liste de Blocage (RBL)</th>
+          <th style="padding:9px 12px;border-bottom:2px solid #cbd5e1;text-align:right;width:24%;">Attaquants Uniques (IPs)</th>
+          <th style="padding:9px 12px;border-bottom:2px solid #cbd5e1;text-align:right;width:24%;">Paquets Bloqués</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${in_rbl_rows}
+      </tbody>
+    </table>
+  </div>
+
+  <!-- Section 3: Top 15 Inbound Attackers -->
+  <div class="mail-sec" style="padding:12px 24px 22px 24px;">
+    <h3 style="margin:0 0 10px 0;font-size:15px;color:#0f172a;">🌐 3. Top 15 des IPs Attaquantes ENTRANTES &amp; Ports Ciblés</h3>
+    <table class="rbl-table" style="width:100%;border-collapse:collapse;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;font-size:12px;">
+      <thead>
+        <tr style="background:#f1f5f9;color:#475569;text-align:left;">
+          <th style="padding:8px 10px;border-bottom:2px solid #cbd5e1;width:44%;">IP Attaquante (Reverse DNS)</th>
+          <th style="padding:8px 10px;border-bottom:2px solid #cbd5e1;text-align:center;width:16%;">Port Ciblé</th>
+          <th style="padding:8px 10px;border-bottom:2px solid #cbd5e1;width:26%;">Intercepté par</th>
+          <th style="padding:8px 10px;border-bottom:2px solid #cbd5e1;text-align:right;width:14%;">Tentatives</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${in_ip_rows}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="mail-foot" style="background:#f8fafc;padding:14px 24px;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;text-align:center;word-break:break-word;overflow-wrap:anywhere;">
+    Rapport sauvegardé dans <code>${html_report_file}</code> &bull; CustomRBLIntegrator v0.4 (${host_name})
+  </div>
+</div>
+</body>
+</html>
+EOF
+
+	log_result "Daily HTML report saved to [ $html_report_file ]."
+
+	# Rotate old daily HTML reports (keep REPORTS_RETENTION_DAYS, default 30 days)
+	local retention_days="${REPORTS_RETENTION_DAYS:-30}"
+	if [[ "$retention_days" =~ ^[0-9]+$ ]] && [ "$retention_days" -gt 0 ]; then
+		local deleted_reports=$(find "${REPORTS_DIR}" -maxdepth 1 -type f -name "daily_report_*.html" -mtime +"$retention_days" -print -delete 2>/dev/null | wc -l)
+		if [ "$deleted_reports" -gt 0 ]; then
+			log_info "Rotated [ $deleted_reports ] daily HTML report(s) older than ${retention_days} days."
+		fi
+	fi
+
+	if [ -n "$ADMIN_MAIL" ]; then
+		{
+			echo "From: $ADMIN_MAIL"
+			echo "To: $ADMIN_MAIL"
+			echo "Subject: $subject"
+			echo "MIME-Version: 1.0"
+			echo "Content-Type: text/html; charset=UTF-8"
+			echo ""
+			cat "$html_report_file"
+		} > "${TMPMAILFILE}"
+		sendmail -f "$ADMIN_MAIL" -t < "${TMPMAILFILE}"
+		rm -f "${TMPMAILFILE}"
+		log_result "Daily HTML investigation report emailed to [ $ADMIN_MAIL ]."
+	fi
+}
+#
 # -----------------
 # -----------------
-#
-#
-#
-#
 #
 ##############
 # Start script
 ##############
-#
 #
 # Check if the PID file already exists
 if [ -e "${PIDFILE}" ]
@@ -1231,6 +2000,23 @@ echo $$ > "${PIDFILE}"
 # Ensure the PID file is deleted when the script exits or is interrupted
 trap cleanup EXIT
 trap 'cleanup; echo; exit 1' SIGHUP SIGINT SIGTERM
+#
+# Creating temporary and reports directories early so all modes (-b, -a, -d) can use them safely
+rm -rf "${TEMP_RBL_DIR}"
+mkdir -m 700 -p "${TEMP_RBL_DIR}"
+mkdir -p "${REPORTS_DIR}"
+#
+# Fast-path for Alert Check mode (-a) and Daily HTML Report mode (-d) (do not overwrite main update log)
+if $alert_check_mode; then
+	run_outbound_alert_check
+	rm -rf "${TEMP_RBL_DIR}"
+	exit 0
+fi
+if $daily_report_mode; then
+	run_daily_investigation_report
+	rm -rf "${TEMP_RBL_DIR}"
+	exit 0
+fi
 #
 # Clean log file
 > "${LOG_FILE}"
@@ -1271,20 +2057,11 @@ if [ "$boot_mode" = true ]
 		if [ "$uptime_seconds" -lt "$threshold" ]
 			then
 				log_result "Boot mode (-b) enabled. System started on [ ${boot_date} ] (Uptime: ${uptime_formatted}). Exiting to avoid slowing down the boot process."
-				send_mail
+				rm -rf "${TEMP_RBL_DIR}"
 				exit 0
 			else
 				log_result "Boot mode (-b) enabled. System started on [ ${boot_date} ] (Uptime: ${uptime_formatted}). Continuing execution."
 		fi
-fi
-#
-# Creating temporary directory securely
-rm -rf "${TEMP_RBL_DIR}"
-mkdir -m 700 -p "${TEMP_RBL_DIR}" 
-# Creating reports directory
-if [ ! -d "${REPORTS_DIR}" ]
-	then
-		mkdir -p "${REPORTS_DIR}"
 fi
 #
 # Initialise the network_type variable
@@ -1368,8 +2145,9 @@ if $check_presence_custom_RBL
 						log_step "Missing IPv4 rules detected in memory. Initiating restoration..."
 						implement_ips_from_file
 					else
-						echo "   - The custom RBL [ $IPV4_IPSET_NAME ]found on ipset list...nothing to do."
-						log_info "The custom RBL [ $IPV4_IPSET_NAME ]found on ipset list...nothing to do."
+						echo "   - The custom RBL [ $IPV4_IPSET_NAME ] found on ipset list...ensuring iptables rules and native whitelist are active."
+						log_info "The custom RBL [ $IPV4_IPSET_NAME ] found on ipset list...ensuring iptables rules and native whitelist are active."
+						check_update_iptables_rules
 				fi
 		fi
 		#
