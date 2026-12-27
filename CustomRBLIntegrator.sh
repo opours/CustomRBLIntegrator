@@ -211,7 +211,7 @@ send_mail() {
 	log_step "Generating modern responsive HTML email report for [ $ADMIN_MAIL ]..."
 
 	{
-		echo "From: $ADMIN_MAIL"
+		echo "From: ${FROM_MAIL:-$ADMIN_MAIL}"
 		echo "To: $ADMIN_MAIL"
 		echo "Subject: $subject"
 		echo "MIME-Version: 1.0"
@@ -321,7 +321,7 @@ send_mail() {
 EOF
 	} > "${TMPMAILFILE}"
 
-	sendmail -f "$ADMIN_MAIL" -t < "${TMPMAILFILE}"
+	sendmail -f "${FROM_MAIL:-$ADMIN_MAIL}" -t < "${TMPMAILFILE}"
 	[ -f "${TMPMAILFILE}" ] && rm "${TMPMAILFILE}"
 }
 #
@@ -1593,7 +1593,7 @@ run_outbound_alert_check() {
 	local subject="⚠️ [ALERTE RBL SORTANT] $(hostname -s) — ${new_alerts_count} flux LAN vers IP(s) blacklistée(s)"
 
 	{
-		echo "From: $ADMIN_MAIL"
+		echo "From: ${FROM_MAIL:-$ADMIN_MAIL}"
 		echo "To: $ADMIN_MAIL"
 		echo "Subject: $subject"
 		echo "MIME-Version: 1.0"
@@ -1664,7 +1664,7 @@ run_outbound_alert_check() {
 EOF
 	} > "${TMPMAILFILE}"
 
-	sendmail -f "$ADMIN_MAIL" -t < "${TMPMAILFILE}"
+	sendmail -f "${FROM_MAIL:-$ADMIN_MAIL}" -t < "${TMPMAILFILE}"
 	rm -f "${TMPMAILFILE}"
 	log_result "Outbound Alert Digest email sent for $new_alerts_count new LAN -> RBL event(s)."
 }
@@ -1955,7 +1955,7 @@ EOF
 
 	if [ -n "$ADMIN_MAIL" ]; then
 		{
-			echo "From: $ADMIN_MAIL"
+			echo "From: ${FROM_MAIL:-$ADMIN_MAIL}"
 			echo "To: $ADMIN_MAIL"
 			echo "Subject: $subject"
 			echo "MIME-Version: 1.0"
@@ -1963,7 +1963,7 @@ EOF
 			echo ""
 			cat "$html_report_file"
 		} > "${TMPMAILFILE}"
-		sendmail -f "$ADMIN_MAIL" -t < "${TMPMAILFILE}"
+		sendmail -f "${FROM_MAIL:-$ADMIN_MAIL}" -t < "${TMPMAILFILE}"
 		rm -f "${TMPMAILFILE}"
 		log_result "Daily HTML investigation report emailed to [ $ADMIN_MAIL ]."
 	fi

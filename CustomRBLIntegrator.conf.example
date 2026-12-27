@@ -177,3 +177,5 @@ IPTABLES_OUT_AUDIT_LOG_PREFIX="CUSTRBL_OUT_ALERT"
 OUTBOUND_ALERT_STATE_FILE="${REPORTS_DIR}/outbound_alert_cooldown.state"
 OUTBOUND_ALERT_LASTRUN_FILE="${REPORTS_DIR}/outbound_alert_lastrun.state"
 SYSLOG_FILE="/var/log/messages"
+# Optional sender address when SMTP relay requires a different From than ADMIN_MAIL (defaults to ADMIN_MAIL)
+#FROM_MAIL="firewall@example.com"
