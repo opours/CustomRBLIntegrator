@@ -18,9 +18,17 @@ This script automate the process of downloading, updating, and enforcing network
 Its primary function is to ensure that firewall rules are continually updated to reflect the latest security intelligence, thereby protecting the network from potential threats identified by various blacklist providers.
 
 ## Features
-- **Automated RBL Updates**: Download and process IP addresses and subnets from various RBL sources, including standard URLs, API URLs, and local files.
+- **Automated RBL Updates**: Download and process IP addresses and subnets from various RBL sources, including standard URLs, API URLs (e.g. AbuseIPDB), and local files.
 
-- **IPSET Management**: Integrate the updated blacklists into IPSET and ensure that the firewall rules are always up to date.
+- **IPSET Management**: Integrate the updated blacklists into IPSET (`hash:net`) and ensure that the firewall rules are always up to date.
+
+- **Whitelist & Native IPFire Ipblocklist Purge (`v0.4`)**: Exclude trusted IPs and CIDR subnets via `whitelist.txt` (with inline `#` / `;` comments), and optionally purge those whitelisted entries from IPFire's native `ipblocklist` ipsets (`APPLY_WHITELIST_TO_NATIVE_IPBLOCKLIST=1`) to eliminate false positives on critical cloud/CDN services.
+
+- **Outbound LAN → RBL Supervision & Audit Mode (`-a`, `v0.4`)**: Monitor outbound connections from LAN hosts toward blacklisted IPs (custom RBL and/or native IPFire ipblocklists) in either non-blocking audit mode (`BLOCK_OUTBOUND=0`) or strict drop mode (`BLOCK_OUTBOUND=1`), with a 12-hour per-pair anti-storm cooldown.
+
+- **Daily 24h HTML Security & Investigation Report (`-d`, `v0.4`)**: Generate and email a 24-hour security summary combining inbound attacks blocked by RBL, Top 15 attacking IPs/ports, and automatic outbound LAN diagnostic verdicts (isolated PC vs. probable Cloud/CDN false positive).
+
+- **Mobile-Responsive HTML Emails (`v0.4`)**: All execution summaries, outbound RBL alerts, and daily investigation reports use responsive HTML/CSS that automatically stacks tables into readable cards on smartphones (iPhone Mail, Gmail, Outlook) with zero horizontal scrolling.
 
 - **Duplicate IP Detection**: Detect and log duplicate IP addresses and subnets across different RBLs.
 
@@ -91,6 +99,18 @@ or/and
 
   * FILL_GLOBAL_INFO_FILE: Enable/disable creation of global RBL information file (0 or 1...1 by default)
 
+  * WHITELIST_FILE: Path to the whitelist file (`whitelist.txt`, see `whitelist.txt.example`) listing IPs/CIDRs that must never be blocked.
+
+  * APPLY_WHITELIST_TO_NATIVE_IPBLOCKLIST: Set to `1` to automatically purge whitelisted IPs from IPFire's native `ipblocklist` ipsets during `-i`.
+
+  * BLOCK_OUTBOUND: Set to `0` (default) to log/audit outbound LAN → RBL traffic without breaking legitimate users on false positives, or `1` to enforce `DROP` on outbound matches.
+
+  * OUTBOUND_ALERT_CUSTOM_RBL / OUTBOUND_ALERT_NATIVE_IPBLOCKLIST: Enable (`1`) or disable (`0`) outbound LAN → RBL alert monitoring for custom RBLs and/or native IPFire ipblocklists.
+
+  * OUTBOUND_ALERT_COOLDOWN / OUTBOUND_ALERT_MIN_INTERVAL: Anti-storm cooldown per `(RBL, LAN IP, Target IP)` pair in seconds (default `43200` = 12h) and minimum interval between alert emails (default `900` = 15 min).
+
+  * REPORTS_RETENTION_DAYS: Number of days to retain generated daily HTML reports in `reports/` (default `30`).
+
 
 The script's other variables can be left as they are, or customized to suit your needs.
 
@@ -153,16 +173,26 @@ chmod 644 /var/ipfire/dma/auth.conf
 
 -b : Boot mode. Checks the system uptime. If it's less than 5 minutes (system is booting), it exits gracefully without making changes, ensuring the firewall boot sequence is not slowed down.
 
+-a : Outbound LAN → RBL alert check. Scans firewall logs for new LAN-to-RBL connections and sends a mobile-responsive HTML digest email with 12h anti-storm cooldown.
+
+-d : Daily 24h HTML investigation report. Generates and emails a complete 24-hour inbound & outbound RBL security summary (also archived under `reports/`).
+
 -h : Display the help message.
 
 <u>Example of a command line just to update the RBL list :</u>
 ```bash
     ./CustomRBLIntegrator.sh -u
 ```
-<u> If you want to use Cron to set up an automatic check and update at a specific time, here's an example: </u>
+<u> If you want to use Cron (`fcrontab` on IPFire) to automate updates, outbound alerts, and daily reports, here is a recommended schedule: </u>
 
-    # Check custom RBLs, update reference file (-u) and update custom ipset list (-i) 
-    30 20 * * *	/usr/local/bin/CustomRBLIntegrator/CustomRBLIntegrator.sh -ui >/dev/null 2>&1
+```cron
+# Check custom RBLs, update reference file (-u) and update custom ipset list (-i)
+45 20 * * *	/usr/local/bin/CustomRBLIntegrator/CustomRBLIntegrator.sh -ui >/dev/null 2>&1
+# Check outbound LAN -> RBL connections & send anti-storm digest alert (-a)
+*/15 * * * *	/usr/local/bin/CustomRBLIntegrator/CustomRBLIntegrator.sh -a >/dev/null 2>&1
+# Send daily 24h HTML security & RBL investigation report (-d)
+05 6 * * *	/usr/local/bin/CustomRBLIntegrator/CustomRBLIntegrator.sh -d >/dev/null 2>&1
+```
 
 After execution, you can view the contents of Iptables to check that the rules have been added.
 here are the rules that should be present into Iptables:
